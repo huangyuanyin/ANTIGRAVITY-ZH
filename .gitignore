@@ -1,0 +1,23 @@
+# macOS
+.DS_Store
+._*
+*.app/
+*.dmg
+
+# Editor and local Python files
+.vscode/
+.idea/
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+
+# Local builds and logs
+/src/Watcher
+/自动中文/Watcher
+*.dSYM/
+*.pyz
+*.log
+/build/
+/dist/
