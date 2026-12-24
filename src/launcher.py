@@ -58,24 +58,88 @@ def official_zip(server):
                 return io.BytesIO(data[start:end+22+comment])
     raise ValueError("没有找到内嵌的简体中文资源包，请检查客户端版本。")
 
+# 2.41 passes the gate inline. 2.43 shares its promise with a later
+# listener. Only change the two boot options, never the shared promise.
+_IDENTIFIER = rb'[a-zA-Z_$][\w$]*'
+_LOCALE = re.compile(
+    rb'\bappConfigLocale\s*:\s*(window\s*\.\s*__APP_CONFIG__\s*\??\.\s*locale'
+    rb'(?:\s*(?:\|\||\?\?)\s*(?:void\s+0|undefined))?)\s*(?=[,}])')
+_ENABLED = re.compile(
+    rb'(?:^|,)\s*enabled\s*:\s*(?P<value>(?P<name>' + _IDENTIFIER + rb')'
+    rb'(?P<inline>\s*\(\s*[\w$]+\s*,\s*\(\s*\)\s*=>\s*[\w$]+\.then\('
+    rb'[\w$]+\s*=>\s*[\w$]+\.storageService\)\s*\))?)\s*(?=[,}]|$)')
+
+
+def verify_language_gate(js, start, gate):
+    name = gate['name']
+    if not gate['inline']:
+        # Resolve only a nearby, unambiguous assignment. The same short
+        # variable names are reused in unrelated scopes throughout main.js.
+        prefix = js[max(0, start - 512):start]
+        assignments = re.findall(rb'(?<![\w$.])' + re.escape(name) +
+                                 rb'\s*=\s*(' + _IDENTIFIER + rb')\s*\(', prefix)
+        check(len(assignments) == 1, "无法确认语言开关的来源。")
+        name = assignments[0]
+    definition = re.compile(rb'\basync\s+function\s+' + re.escape(name) + rb'\s*\(')
+    matches = list(definition.finditer(js))
+    check(len(matches) == 1, "无法唯一识别语言开关函数。")
+    body = js[matches[0].end():matches[0].end() + 1024]
+    # Stop at the end of this function. Do not accept a flag found in
+    # subsequent code. Unknown syntax before the marker fails closed.
+    depth = 0
+    for token in re.finditer(rb"""[{}]|["']enable-i18n["']|\bfunction\b""", body):
+        if token[0] == b'{':
+            depth += 1
+        elif token[0] == b'}':
+            depth -= 1
+            if depth <= 0:
+                break
+        elif token[0] == b'function':
+            break
+        elif depth:
+            return
+    raise ValueError("语言开关结构有变。")
+
+
+def translate_script(js):
+    candidates = []
+    for locale in _LOCALE.finditer(js):
+        # Only a flat options object passed to a function, not the separate
+        # locale lookup in Settings or the navigator defaults.
+        start = js.rfind(b'{', max(0, locale.start() - 1024), locale.start())
+        end = js.find(b'}', locale.end(), locale.end() + 1024)
+        if start < 0 or end < 0 or not js[max(0, start - 16):start].rstrip().endswith(b'('):
+            continue
+        options = js[start + 1:end]
+        if b'{' in options or b'}' in options or b'storageService' not in options:
+            continue
+        if not re.search(rb'(?:^|,)\s*enabled\s*:', options):
+            continue
+        candidates.append((start, options, locale))
+
+    check(len(candidates) == 1, "无法唯一识别界面语言开关。")
+    start, options, locale = candidates[0]
+    check(options.count(b'appConfigLocale') == 1 and
+          len(re.findall(rb'(?:^|,)\s*enabled\s*:', options)) == 1, "语言配置含有重复字段。")
+    gate = _ENABLED.search(options)
+    check(gate, "未能识别语言开关参数。")
+    verify_language_gate(js, start, gate)
+
+    # Apply right-to-left so field order and unrelated new options don't matter.
+    begin, end = gate.span('value')
+    edits = [(start + 1 + begin, start + 1 + end, b'true'), (*locale.span(1), b'"zh-CN"')]
+    for left, right, value in sorted(edits, reverse=True):
+        js = js[:left] + value + js[right:]
+    return js
+
+
 def translations(resources):
     with zipfile.ZipFile(official_zip(resources / "bin/language_server")) as source:
         zh = json.loads(source.read("i18n/zh-CN.json"))
         en = json.loads(source.read("i18n/en.json"))
         check(zh and zh.keys() == en.keys(), "中英文语言包的键不匹配。")
         js = source.read("main.js")
-        # Only the i18n initialization call, leaving every other experiment intact.
-        pattern = rb'enabled:([\w$]+)\([\w$]+,\(\)=>[\w$]+\.then\([\w$]+=>[\w$]+\.storageService\)\)(?=,appConfigLocale:window\.__APP_CONFIG__\?\.locale\|\|void 0)'
-        hits = list(re.finditer(pattern, js))
-        check(len(hits) == 1, "无法唯一识别界面语言开关。")
-        hit = hits[0]
-        gate = js.split(b"async function " + hit[1] + b"(")
-        check(len(gate) == 2 and b'"enable-i18n"' in gate[1][:650], "语言开关结构有变。")
-        locale = b',appConfigLocale:window.__APP_CONFIG__?.locale||void 0'
-        end = hit.end()+len(locale)
-        check(js[hit.end():end] == locale, "未能识别语言参数。")
-        patched = js[:hit.start()] + b'enabled:true,appConfigLocale:"zh-CN"' + js[end:]
-        return js, patched
+        return js, translate_script(js)
 
 class Session:
     def __init__(self, app, home=None, prepared=None):
